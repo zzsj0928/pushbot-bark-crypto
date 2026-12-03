@@ -233,7 +233,8 @@ jobs:
         if: success() && !cancelled()
         run: |
           mkdir -p pkgs
-          find pbc-sdk/bin/packages -type f \( -name "*.ipk" -o -name "*.apk" \) -exec cp {} pkgs/ \;
+          # 只收本包：SDK 自带 bin/packages 预构建包，全收会把产物撑到 GB 级并触发上传限流
+          find pbc-sdk/bin/packages -type f \( -name "*pushbot-bark-crypto*.ipk" -o -name "*pushbot-bark-crypto*.apk" \) -exec cp {} pkgs/ \;
           echo "=== 产物 ==="
           ls -lh pkgs/
 
@@ -264,7 +265,7 @@ jobs:
         id: collect
         run: |
           mkdir -p release-pkgs
-          find artifacts -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} release-pkgs/ \;
+          find artifacts -type f \( -name "*pushbot-bark-crypto*.apk" -o -name "*pushbot-bark-crypto*.ipk" \) -exec cp {} release-pkgs/ \;
           echo "=== 最终产物 ==="
           ls -lh release-pkgs/
 
@@ -451,16 +452,17 @@ jobs:
           HOSTAPK="$PWD/pbc-sdk/staging_dir/host/bin/apk"
           USIGNBIN="$PWD/pbc-sdk/staging_dir/host/bin/usign"
           # 各架构产物归位：ipk 全量（平铺追加），apk 按架构分次索引
-          ALLIPK=$(ls artifacts/pks-* 2>/dev/null || true)
+          # 先清空再生成：feed 分支是覆盖式维护，残留旧文件会越积越多
+          rm -rf feed feedwork
           mkdir -p feedwork/ipk feedwork/apk
-          find artifacts -name "*.ipk" -exec cp {} feedwork/ipk/ \;
+          find artifacts -name "*pushbot-bark-crypto*.ipk" -exec cp {} feedwork/ipk/ \;
           # 对每个出现过的 apk 架构各跑一次（ipk 段幂等追加，apk 段各归各目录）
           for dir in artifacts/pkgs-APK-*; do
             [ -d "$dir" ] || continue
             ARCH=${dir#artifacts/pkgs-APK-}
             mkdir -p "feedwork/one/$ARCH"
-            find artifacts -name "*.ipk" -exec cp {} "feedwork/one/$ARCH/" \;
-            cp "$dir"/*.apk "feedwork/one/$ARCH/" 2>/dev/null || true
+            find artifacts -name "*pushbot-bark-crypto*.ipk" -exec cp {} "feedwork/one/$ARCH/" \;
+            cp "$dir"/*pushbot-bark-crypto*.apk "feedwork/one/$ARCH/" 2>/dev/null || true
             ARCH="$ARCH" SIGN_KEY="$APKKEY" USIGN_KEY="$USIGN_KEY" USIGN_BIN="$USIGNBIN" \
               tools/make-feed.sh "feedwork/one/$ARCH" feed "$HOSTAPK"
           done
@@ -477,7 +479,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # feed 分支存在则检出，不存在则以当前内容开新分支
+          # 生成结果先挪开：feed 分支检出时会与未跟踪的 feed/ 冲突或覆盖新内容
+          mv feed /tmp/newfeed
           if git ls-remote --exit-code origin feed >/dev/null 2>&1; then
             git fetch origin feed
             git checkout -B feed origin/feed
@@ -485,8 +488,10 @@ jobs:
             git checkout --orphan feed
             git rm -rf --cached . >/dev/null 2>&1 || true
           fi
-          # feed 分支只保留 feed 目录
+          # feed 分支只保留 feed 目录，旧内容整体替换
           find . -mindepth 1 -maxdepth 1 ! -name feed ! -name .git -exec rm -rf {} +
+          rm -rf feed
+          mv /tmp/newfeed feed
           touch feed/.nojekyll
           git add -A feed
           if git diff --cached --quiet; then
@@ -496,5 +501,3 @@ jobs:
             git push origin feed
             echo "feed 分支已更新"
           fi
-          # 回到 main（避免污染后续步骤）
-          git checkout -B main origin/main 2>/dev/null || true
