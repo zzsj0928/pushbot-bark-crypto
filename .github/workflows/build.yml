@@ -460,6 +460,16 @@ jobs:
           tar --zstd -xf sdk.tar.zst -C pbc-sdk --strip-components=1
           rm -f sdk.tar.zst
 
+      # 缓存命中时只还原了压缩包、没有解压产物——补解压；
+      # 未命中时 Prepare 已解压，此步检测到 apk 已存在即跳过
+      - name: Extract SDK tools
+        run: |
+          if [ ! -x pbc-sdk/staging_dir/host/bin/apk ]; then
+            mkdir -p pbc-sdk
+            tar --zstd -xf sdk.tar.zst -C pbc-sdk --strip-components=1
+            rm -f sdk.tar.zst
+          fi
+
       - name: Prepare signing keys
         run: |
           APKKEY=apksign.pem
