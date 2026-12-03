@@ -70,6 +70,34 @@ jobs:
             target_cfg: |
               CONFIG_TARGET_mediatek=y
               CONFIG_TARGET_mediatek_filogic=y
+          - sdk_release: snapshots
+            sdk_target: ath79/generic
+            arch: mips_24kc
+            pkg_type: APK
+            target_cfg: |
+              CONFIG_TARGET_ath79=y
+              CONFIG_TARGET_ath79_generic=y
+          - sdk_release: snapshots
+            sdk_target: ramips/mt7621
+            arch: mipsel_24kc
+            pkg_type: APK
+            target_cfg: |
+              CONFIG_TARGET_ramips=y
+              CONFIG_TARGET_ramips_mt7621=y
+          - sdk_release: snapshots
+            sdk_target: bcm27xx/bcm2711
+            arch: aarch64_cortex-a72
+            pkg_type: APK
+            target_cfg: |
+              CONFIG_TARGET_bcm27xx=y
+              CONFIG_TARGET_bcm27xx_bcm2711=y
+          - sdk_release: snapshots
+            sdk_target: sunxi/cortexa7
+            arch: arm_cortex-a7_neon-vfpv4
+            pkg_type: APK
+            target_cfg: |
+              CONFIG_TARGET_sunxi=y
+              CONFIG_TARGET_sunxi_cortexa7=y
           # 正式版 SDK 产出 ipk（opkg 设备）
           - sdk_release: '24.10.2'
             sdk_target: x86/64
@@ -108,7 +136,7 @@ jobs:
               CONFIG_TARGET_bcm27xx_bcm2711=y
           - sdk_release: '24.10.2'
             sdk_target: sunxi/cortexa7
-            arch: arm_cortex-a7
+            arch: arm_cortex-a7_neon-vfpv4
             pkg_type: IPK
             target_cfg: |
               CONFIG_TARGET_sunxi=y
@@ -158,18 +186,29 @@ jobs:
         uses: actions/cache/restore@v4
         if: inputs.use_cache != false
         with:
-          path: pbc-sdk
-          key: pbc-sdk-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-${{ runner.os }}
+          # 只缓存 SDK 原始压缩包（~220MB）：整树缓存单个 ~8GB、12腿远超10GB限额被反复逐出
+          path: sdk.tar.zst
+          key: pbc-sdk-tarball-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-${{ runner.os }}
           restore-keys: |
-            pbc-sdk-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-
+            pbc-sdk-tarball-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-
 
-      - name: Download and extract SDK
+      - name: Download SDK
         if: steps.cache.outputs.cache-hit != 'true'
+        run: curl -fL --retry 3 -o sdk.tar.zst "${{ steps.sdk.outputs.url }}"
+
+      # 先存再解压：即使解压/后续失败，压缩包也已入缓存
+      - name: Save SDK cache (tarball)
+        uses: actions/cache/save@v4
+        if: success() && steps.cache.outputs.cache-hit != 'true' && inputs.use_cache != false
+        with:
+          path: sdk.tar.zst
+          key: pbc-sdk-tarball-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-${{ runner.os }}
+
+      - name: Extract SDK
         run: |
-          curl -fL --retry 3 -o /tmp/sdk.tar.zst "${{ steps.sdk.outputs.url }}"
           mkdir -p pbc-sdk
-          tar --zstd -xf /tmp/sdk.tar.zst -C pbc-sdk --strip-components=1
-          rm -f /tmp/sdk.tar.zst
+          tar --zstd -xf sdk.tar.zst -C pbc-sdk --strip-components=1
+          rm -f sdk.tar.zst
 
       # 签名策略（与 pushbot 仓库一致）：有 Secret → Zed 固定私钥逐包签名，
       # 产物可被设备端 /etc/apk/keys/zed-openwrt-apk.pem 信任；
@@ -216,25 +255,22 @@ jobs:
         run: |
           cd pbc-sdk
           make defconfig
-          make download -j8
-          find dl -size -1024c -exec ls -l {} \;
-          find dl -size -1024c -exec rm -f {} \;
+          # 不做全量 make download：单包构建唯一外部依赖是 libopenssl，编译时按需下载即可；
+          # 全量下载会拉内核与全部固件源码（数GB），曾造成长时间挂死与 ~8GB 级缓存
           echo -e "$(nproc) thread compile"
-          make package/${{ env.PLUGIN_NAME }}/compile -j$(nproc) || make package/${{ env.PLUGIN_NAME }}/compile -j1 V=s
-
-      - name: Save SDK cache
-        uses: actions/cache/save@v4
-        if: success() && steps.cache.outputs.cache-hit != 'true' && inputs.use_cache != false
-        with:
-          path: pbc-sdk
-          key: pbc-sdk-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-${{ runner.os }}
+          timeout 3600 make package/${{ env.PLUGIN_NAME }}/compile -j$(nproc) || timeout 3600 make package/${{ env.PLUGIN_NAME }}/compile -j1 V=s
 
       - name: Organize and upload artifacts
         if: success() && !cancelled()
         run: |
           mkdir -p pkgs
           # 只收本包：SDK 自带 bin/packages 预构建包，全收会把产物撑到 GB 级并触发上传限流
-          find pbc-sdk/bin/packages -type f \( -name "*pushbot-bark-crypto*.ipk" -o -name "*pushbot-bark-crypto*.apk" \) -exec cp {} pkgs/ \;
+          find pbc-sdk/bin/packages -type f -name "*pushbot-bark-crypto*.ipk" -exec cp {} pkgs/ \;
+          # ipk 文件名自带架构；apk 不带（apk 惯例），两条 snapshots 腿会同名覆盖——补架构后缀
+          find pbc-sdk/bin/packages -type f -name "*pushbot-bark-crypto*.apk" | while read -r f; do
+            base=$(basename "$f")
+            cp "$f" "pkgs/${base%.apk}_${{ matrix.arch }}.apk"
+          done
           echo "=== 产物 ==="
           ls -lh pkgs/
 
@@ -408,20 +444,21 @@ jobs:
         id: toolcache
         uses: actions/cache/restore@v4
         with:
-          path: pbc-sdk
-          key: pbc-sdk-snapshots-x86-64-${{ runner.os }}
+          # 与构建腿 snapshots x86_64 共用同一把 tarball key（该腿先存，这里直接命中）
+          path: sdk.tar.zst
+          key: pbc-sdk-tarball-snapshots-x86/64-${{ runner.os }}
           restore-keys: |
-            pbc-sdk-snapshots-x86-64-
+            pbc-sdk-tarball-snapshots-x86/64-
 
       - name: Prepare SDK tools
         if: steps.toolcache.outputs.cache-hit != 'true'
         run: |
           BASE="https://downloads.openwrt.org/snapshots/targets/x86/64"
           FILE=$(curl -fsSL "$BASE/" | grep -oE 'openwrt-sdk-[A-Za-z0-9._-]+\.tar\.zst' | head -1)
-          curl -fL --retry 3 -o /tmp/sdk.tar.zst "$BASE/$FILE"
+          curl -fL --retry 3 -o sdk.tar.zst "$BASE/$FILE"
           mkdir -p pbc-sdk
-          tar --zstd -xf /tmp/sdk.tar.zst -C pbc-sdk --strip-components=1
-          rm -f /tmp/sdk.tar.zst
+          tar --zstd -xf sdk.tar.zst -C pbc-sdk --strip-components=1
+          rm -f sdk.tar.zst
 
       - name: Prepare signing keys
         run: |
