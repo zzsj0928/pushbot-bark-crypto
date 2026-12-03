@@ -151,12 +151,12 @@ jobs:
       - name: Restore SDK cache
         id: cache
         uses: actions/cache/restore@v4
-        if: ${{ inputs.use_cache != false }}
+        if: inputs.use_cache != false
         with:
           path: pbc-sdk
-          key: pbc-sdk-${{ matrix.sdk_release }}-${{ replace(matrix.sdk_target, '/', '-') }}-${{ runner.os }}
+          key: pbc-sdk-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-${{ runner.os }}
           restore-keys: |
-            pbc-sdk-${{ matrix.sdk_release }}-${{ replace(matrix.sdk_target, '/', '-') }}-
+            pbc-sdk-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-
 
       - name: Download and extract SDK
         if: steps.cache.outputs.cache-hit != 'true'
@@ -217,10 +217,10 @@ jobs:
 
       - name: Save SDK cache
         uses: actions/cache/save@v4
-        if: success() && steps.cache.outputs.cache-hit != 'true' && ${{ inputs.use_cache != false }}
+        if: success() && steps.cache.outputs.cache-hit != 'true' && inputs.use_cache != false
         with:
           path: pbc-sdk
-          key: pbc-sdk-${{ matrix.sdk_release }}-${{ replace(matrix.sdk_target, '/', '-') }}-${{ runner.os }}
+          key: pbc-sdk-${{ matrix.sdk_release }}-${{ matrix.sdk_target }}-${{ runner.os }}
 
       - name: Organize and upload artifacts
         if: success() && !cancelled()
