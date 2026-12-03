@@ -1,0 +1,493 @@
+# pushbot-bark-crypto 多架构构建与 feed 发布
+#
+# 设计对齐 luci-app-pushbot 仓库的基础约定：
+#   - push Makefile（升 r）触发发版，workflow_dispatch 手动可选参数
+#   - SDK 缓存（Restore/Save 分离，等价于 pushbot 的 OpenWrt 源码缓存）
+#   - Zed 私钥逐包签名（无 Secret 的 fork 构建显式关闭签名）
+#   - 从 Makefile 提取版本号打 tag、changelog 自动生成
+#   - 保留策略：tag 80 / release 30 / workflow run 15（与 pushbot 相同）
+# 本仓库特有：
+#   - 官方 SDK 矩阵按目标平台编译（SDK <5 分钟/腿，无需全树）
+#   - 构建后汇总生成 feed 索引并推送到 feed 分支（主包自动安装的数据源）
+
+name: Pushbot-Bark-Crypto-Build
+
+on:
+  push:
+    paths:
+      - 'Makefile'
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      use_cache:
+        description: '使用 SDK 缓存加速编译（默认开启；关闭则全新下载构建）'
+        required: false
+        default: true
+        type: boolean
+      ssh:
+        description: 'SSH connection to Actions'
+        required: false
+        default: 'false'
+      chosen-os:
+        required: true
+        default: ubuntu-24.04
+        type: choice
+        options:
+          - ubuntu-20.04
+          - ubuntu-22.04
+          - ubuntu-24.04
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  TZ: Asia/Shanghai
+  PLUGIN_NAME: pushbot-bark-crypto
+  REPO_URL: https://github.com/zzsj0928/pushbot-bark-crypto.git
+
+jobs:
+  build:
+    if: github.repository == 'zzsj0928/pushbot-bark-crypto'
+    runs-on: ${{ inputs.chosen-os || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # snapshots 产出 apk（对应 apk-tools3 设备，如官方 x86_64/APK 批次）
+          - sdk_release: snapshots
+            sdk_target: x86/64
+            arch: x86_64
+            pkg_type: APK
+            target_cfg: |
+              CONFIG_TARGET_x86=y
+              CONFIG_TARGET_x86_64=y
+          - sdk_release: snapshots
+            sdk_target: mediatek/filogic
+            arch: aarch64_cortex-a53
+            pkg_type: APK
+            target_cfg: |
+              CONFIG_TARGET_mediatek=y
+              CONFIG_TARGET_mediatek_filogic=y
+          # 正式版 SDK 产出 ipk（opkg 设备）
+          - sdk_release: '24.10.2'
+            sdk_target: x86/64
+            arch: x86_64
+            pkg_type: IPK
+            target_cfg: |
+              CONFIG_TARGET_x86=y
+              CONFIG_TARGET_x86_64=y
+          - sdk_release: '24.10.2'
+            sdk_target: mediatek/filogic
+            arch: aarch64_cortex-a53
+            pkg_type: IPK
+            target_cfg: |
+              CONFIG_TARGET_mediatek=y
+              CONFIG_TARGET_mediatek_filogic=y
+          - sdk_release: '24.10.2'
+            sdk_target: ath79/generic
+            arch: mips_24kc
+            pkg_type: IPK
+            target_cfg: |
+              CONFIG_TARGET_ath79=y
+              CONFIG_TARGET_ath79_generic=y
+          - sdk_release: '24.10.2'
+            sdk_target: ramips/mt7621
+            arch: mipsel_24kc
+            pkg_type: IPK
+            target_cfg: |
+              CONFIG_TARGET_ramips=y
+              CONFIG_TARGET_ramips_mt7621=y
+          - sdk_release: '24.10.2'
+            sdk_target: bcm27xx/bcm2711
+            arch: aarch64_cortex-a72
+            pkg_type: IPK
+            target_cfg: |
+              CONFIG_TARGET_bcm27xx=y
+              CONFIG_TARGET_bcm27xx_bcm2711=y
+          - sdk_release: '24.10.2'
+            sdk_target: sunxi/cortexa7
+            arch: arm_cortex-a7
+            pkg_type: IPK
+            target_cfg: |
+              CONFIG_TARGET_sunxi=y
+              CONFIG_TARGET_sunxi_cortexa7=y
+
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 512
+          swap-size-mb: 1024
+          overprovision-lvm: 'true'
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          CHOSEN_OS: ${{ inputs.chosen-os }}
+        run: |
+          sudo -E apt -qq update -y
+          sudo -E apt -qq install $(curl -fsSL https://raw.githubusercontent.com/zouyq/openwrt-build-action/main/dep/${CHOSEN_OS}) -y
+          sudo timedatectl set-timezone "$TZ"
+
+      - name: Resolve SDK download URL
+        id: sdk
+        run: |
+          BASE="https://downloads.openwrt.org/${{ matrix.sdk_release }}/targets/${{ matrix.sdk_target }}"
+          FILE=$(curl -fsSL "$BASE/" | grep -oE 'openwrt-sdk-[A-Za-z0-9._-]+\.tar\.zst' | head -1)
+          if [ -z "$FILE" ]; then
+            echo "无法在 $BASE 找到 SDK（release/target 是否存在？）"
+            exit 1
+          fi
+          echo "url=$BASE/$FILE" >> "$GITHUB_OUTPUT"
+          echo "SDK: $BASE/$FILE"
+
+      - name: Restore SDK cache
+        id: cache
+        uses: actions/cache/restore@v4
+        if: ${{ inputs.use_cache != false }}
+        with:
+          path: pbc-sdk
+          key: pbc-sdk-${{ matrix.sdk_release }}-${{ replace(matrix.sdk_target, '/', '-') }}-${{ runner.os }}
+          restore-keys: |
+            pbc-sdk-${{ matrix.sdk_release }}-${{ replace(matrix.sdk_target, '/', '-') }}-
+
+      - name: Download and extract SDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 3 -o /tmp/sdk.tar.zst "${{ steps.sdk.outputs.url }}"
+          mkdir -p pbc-sdk
+          tar --zstd -xf /tmp/sdk.tar.zst -C pbc-sdk --strip-components=1
+          rm -f /tmp/sdk.tar.zst
+
+      # 签名策略（与 pushbot 仓库一致）：有 Secret → Zed 固定私钥逐包签名，
+      # 产物可被设备端 /etc/apk/keys/zed-openwrt-apk.pem 信任；
+      # 无 Secret（fork 构建）→ 关闭逐包签名，不替 fork 承担签名维护责任。
+      # 仅 APK 需要（ipk 由 feed 索引的 usign 签名覆盖，包内 SHA256sum 校验内容）。
+      - name: Sign packages with Zed key (only with Secret)
+        if: matrix.pkg_type == 'APK'
+        run: |
+          if [ -n "${{ secrets.ZED_OPENWRT_APK_PRIVATE_KEY }}" ]; then
+            cat > pbc-sdk/private-key.pem <<'ZEDKEY'
+          ${{ secrets.ZED_OPENWRT_APK_PRIVATE_KEY }}
+          ZEDKEY
+            openssl pkey -in pbc-sdk/private-key.pem -pubout -out pbc-sdk/public-key.pem
+            echo "CONFIG_SIGN_EACH_PACKAGE=y" >> pbc-sdk/.config
+            echo "=== 已配置 Zed 固定私钥签名 ==="
+            head -1 pbc-sdk/private-key.pem
+          else
+            echo "CONFIG_SIGN_EACH_PACKAGE=n" >> pbc-sdk/.config
+            echo "=== 无 Secret（fork 构建），不签名 ==="
+          fi
+
+      - name: Load custom configuration
+        run: |
+          cd pbc-sdk
+          echo "${{ matrix.target_cfg }}" >> .config
+          echo "CONFIG_PACKAGE_${{ env.PLUGIN_NAME }}=y" >> .config
+
+      - name: SSH connection to Actions
+        uses: lhotari/action-upterm@v1
+        if: github.event.inputs.ssh == 'true'
+        with:
+          limit-access-to-actor: true
+          wait-timeout-minutes: 5
+
+      - name: Update and Install feeds
+        run: |
+          cd pbc-sdk
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Download and Compile
+        run: |
+          cd pbc-sdk
+          make defconfig
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+          echo -e "$(nproc) thread compile"
+          make package/${{ env.PLUGIN_NAME }}/compile -j$(nproc) || make package/${{ env.PLUGIN_NAME }}/compile -j1 V=s
+
+      - name: Save SDK cache
+        uses: actions/cache/save@v4
+        if: success() && steps.cache.outputs.cache-hit != 'true' && ${{ inputs.use_cache != false }}
+        with:
+          path: pbc-sdk
+          key: pbc-sdk-${{ matrix.sdk_release }}-${{ replace(matrix.sdk_target, '/', '-') }}-${{ runner.os }}
+
+      - name: Organize and upload artifacts
+        if: success() && !cancelled()
+        run: |
+          mkdir -p pkgs
+          find pbc-sdk/bin/packages -type f \( -name "*.ipk" -o -name "*.apk" \) -exec cp {} pkgs/ \;
+          echo "=== 产物 ==="
+          ls -lh pkgs/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        if: success() && !cancelled()
+        with:
+          name: pkgs-${{ matrix.pkg_type }}-${{ matrix.arch }}
+          path: pkgs/
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: always() && needs.build.result == 'success' && github.repository == 'zzsj0928/pushbot-bark-crypto'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: pkgs-*
+
+      - name: Collect packages
+        id: collect
+        run: |
+          mkdir -p release-pkgs
+          find artifacts -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} release-pkgs/ \;
+          echo "=== 最终产物 ==="
+          ls -lh release-pkgs/
+
+          # 从 Makefile 提取版本号
+          VER=$(grep '^PKG_VERSION' Makefile | head -1 | cut -d= -f2)
+          REL=$(grep '^PKG_RELEASE' Makefile | head -1 | cut -d= -f2)
+          TAG="pushbot-bark-crypto-v${VER}-r${REL}"
+          echo "VERSION=v${VER}-r${REL}" >> "$GITHUB_ENV"
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "=== 版本: ${TAG} ==="
+
+      - name: Generate changelog
+        id: changelog
+        run: |
+          PREV_TAG=$(git tag -l "pushbot-bark-crypto-v*" --sort=-v:refname | head -n1)
+          echo "上一个 tag: ${PREV_TAG:-无}"
+
+          {
+            echo "# ${TAG}"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "## 变更 (${PREV_TAG} → ${TAG})"
+              echo ""
+              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s" --no-merges
+              echo ""
+              echo ""
+              echo "## 产物"
+              echo ""
+              echo "| 文件 | 说明 |"
+              echo "|------|------|"
+              find release-pkgs -type f -printf "| %f | |\n" | sort
+            else
+              echo "## 首次发布"
+              echo ""
+              git log --pretty=format:"- %s" --no-merges -20
+              echo ""
+            fi
+          } > release-body.md
+
+          cat release-body.md
+
+      - name: Create tag and release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "tag ${TAG} 已存在，跳过创建（更新产物到已有 Release）"
+          else
+            echo "创建 tag: ${TAG}"
+            git tag "${TAG}"
+            git push origin "${TAG}"
+          fi
+
+          gh release delete "${TAG}" --repo "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "${TAG}" \
+            --repo "${{ github.repository }}" \
+            --title "${TAG}" \
+            --notes-file release-body.md \
+            release-pkgs/*
+
+      - name: Clean old tags (keep 80)
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAGS=$(git tag -l "pushbot-bark-crypto-v*" --sort=-v:refname)
+          COUNT=$(echo "$TAGS" | grep -c . || echo 0)
+          echo "当前 tag 数: ${COUNT}"
+          if [ "$COUNT" -gt 80 ]; then
+            echo "$TAGS" | tail -n +81 | while read -r t; do
+              echo "删除旧 tag: ${t}"
+              git push --delete origin "${t}" 2>/dev/null || true
+              gh release delete "${t}" --repo "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+            done
+          fi
+
+      - name: Clean old releases (keep 30)
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --repo "${{ github.repository }}" --limit 100 \
+            --json tagName,createdAt --jq '.[] | "\(.createdAt) \(.tagName)"' \
+            | sort -r > /tmp/releases.txt
+          TOTAL=$(wc -l < /tmp/releases.txt)
+          echo "当前 release 数: ${TOTAL}"
+          if [ "$TOTAL" -gt 30 ]; then
+            tail -n +31 /tmp/releases.txt | while read -r line; do
+              TAG=$(echo "$line" | cut -d' ' -f2-)
+              [ "$TAG" = "${{ env.TAG }}" ] && continue
+              echo "删除旧 release: ${TAG}"
+              gh release delete "${TAG}" --repo "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+            done
+          fi
+
+      - name: Clean old workflow runs (keep 15)
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REPO="${{ github.repository }}"
+          NOW=$(date +%s)
+          curl -s -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${REPO}/actions/runs?per_page=100&status=completed" \
+            > /tmp/runs.json
+          SELF="${{ github.run_id }}"
+          jq -r --argjson now "$NOW" --arg self "$SELF" '
+            .workflow_runs | to_entries[] |
+            select(.value.id != ($self|tonumber)) |
+            .key as $i | .value.id as $id |
+            (.value.created_at | fromdateiso8601) as $ct |
+            if (($now - $ct) / 86400 > 180) or ($i >= 15) then "\($id)" else empty end
+          ' /tmp/runs.json | while read -r RID; do
+            echo "删除 run: ${RID}"
+            curl -s -X DELETE -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              "https://api.github.com/repos/${REPO}/actions/runs/${RID}" -o /dev/null
+          done
+
+  # 汇总各架构产物生成 feed 索引，推送到 feed 分支——
+  # 主包 bark_crypto_install 的数据源（固定链接、内容随发版自动更新）。
+  publish-feed:
+    needs: build
+    runs-on: ubuntu-latest
+    if: always() && needs.build.result == 'success' && github.repository == 'zzsj0928/pushbot-bark-crypto'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: pkgs-*
+
+      # feed 索引工具（host apk 的 mkndx / usign）取自 snapshots SDK，
+      # 与构建缓存共用同一把 key，命中缓存时几乎零成本。
+      - name: Restore SDK cache (index tools)
+        id: toolcache
+        uses: actions/cache/restore@v4
+        with:
+          path: pbc-sdk
+          key: pbc-sdk-snapshots-x86-64-${{ runner.os }}
+          restore-keys: |
+            pbc-sdk-snapshots-x86-64-
+
+      - name: Prepare SDK tools
+        if: steps.toolcache.outputs.cache-hit != 'true'
+        run: |
+          BASE="https://downloads.openwrt.org/snapshots/targets/x86/64"
+          FILE=$(curl -fsSL "$BASE/" | grep -oE 'openwrt-sdk-[A-Za-z0-9._-]+\.tar\.zst' | head -1)
+          curl -fL --retry 3 -o /tmp/sdk.tar.zst "$BASE/$FILE"
+          mkdir -p pbc-sdk
+          tar --zstd -xf /tmp/sdk.tar.zst -C pbc-sdk --strip-components=1
+          rm -f /tmp/sdk.tar.zst
+
+      - name: Prepare signing keys
+        run: |
+          APKKEY=apksign.pem
+          USIGNKEY=feedsign.key
+          if [ -n "${{ secrets.ZED_OPENWRT_APK_PRIVATE_KEY }}" ]; then
+            cat > "$APKKEY" <<'ZEDKEY'
+          ${{ secrets.ZED_OPENWRT_APK_PRIVATE_KEY }}
+          ZEDKEY
+          else
+            APKKEY=""
+            echo "警告: 缺少 ZED_OPENWRT_APK_PRIVATE_KEY，apk 索引将不签名" >&2
+          fi
+          if [ -n "${{ secrets.USIGN_FEED_PRIVATE_KEY }}" ]; then
+            cat > "$USIGNKEY" <<'USIGNKEY'
+          ${{ secrets.USIGN_FEED_PRIVATE_KEY }}
+          USIGNKEY
+          else
+            USIGNKEY=""
+            echo "警告: 缺少 USIGN_FEED_PRIVATE_KEY，ipk 索引将不签名（check_signature 设备会拒绝）" >&2
+          fi
+          echo "APK_KEY=$APKKEY" >> "$GITHUB_ENV"
+          echo "USIGN_KEY=$USIGNKEY" >> "$GITHUB_ENV"
+
+      - name: Generate feed indexes
+        run: |
+          chmod +x tools/make-feed.sh
+          HOSTAPK="$PWD/pbc-sdk/staging_dir/host/bin/apk"
+          USIGNBIN="$PWD/pbc-sdk/staging_dir/host/bin/usign"
+          # 各架构产物归位：ipk 全量（平铺追加），apk 按架构分次索引
+          ALLIPK=$(ls artifacts/pks-* 2>/dev/null || true)
+          mkdir -p feedwork/ipk feedwork/apk
+          find artifacts -name "*.ipk" -exec cp {} feedwork/ipk/ \;
+          # 对每个出现过的 apk 架构各跑一次（ipk 段幂等追加，apk 段各归各目录）
+          for dir in artifacts/pkgs-APK-*; do
+            [ -d "$dir" ] || continue
+            ARCH=${dir#artifacts/pkgs-APK-}
+            mkdir -p "feedwork/one/$ARCH"
+            find artifacts -name "*.ipk" -exec cp {} "feedwork/one/$ARCH/" \;
+            cp "$dir"/*.apk "feedwork/one/$ARCH/" 2>/dev/null || true
+            ARCH="$ARCH" SIGN_KEY="$APKKEY" USIGN_KEY="$USIGN_KEY" USIGN_BIN="$USIGNBIN" \
+              tools/make-feed.sh "feedwork/one/$ARCH" feed "$HOSTAPK"
+          done
+          # 若没有任何 apk 架构（纯 ipk 构建），至少生成 ipk 段
+          if [ ! -d feed/apk ]; then
+            USIGN_KEY="$USIGN_KEY" USIGN_BIN="$USIGNBIN" tools/make-feed.sh feedwork/ipk feed "$HOSTAPK"
+          fi
+          echo "=== feed 结构 ==="
+          find feed -type f | sort
+
+      - name: Push to feed branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # feed 分支存在则检出，不存在则以当前内容开新分支
+          if git ls-remote --exit-code origin feed >/dev/null 2>&1; then
+            git fetch origin feed
+            git checkout -B feed origin/feed
+          else
+            git checkout --orphan feed
+            git rm -rf --cached . >/dev/null 2>&1 || true
+          fi
+          # feed 分支只保留 feed 目录
+          find . -mindepth 1 -maxdepth 1 ! -name feed ! -name .git -exec rm -rf {} +
+          touch feed/.nojekyll
+          git add -A feed
+          if git diff --cached --quiet; then
+            echo "feed 内容无变化，跳过推送"
+          else
+            git commit -m "feed: 更新索引与安装包"
+            git push origin feed
+            echo "feed 分支已更新"
+          fi
+          # 回到 main（避免污染后续步骤）
+          git checkout -B main origin/main 2>/dev/null || true

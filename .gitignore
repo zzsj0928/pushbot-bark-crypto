@@ -1,0 +1,9 @@
+# 构建产物与本地工具
+pkgs/
+feedwork/
+pbc-sdk/
+*.tar.zst
+*.apk
+*.ipk
+apksign.pem
+feedsign.key
