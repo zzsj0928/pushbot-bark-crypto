@@ -510,7 +510,7 @@ jobs:
             mkdir -p "feedwork/one/$ARCH"
             find artifacts -name "*pushbot-bark-crypto*.ipk" -exec cp {} "feedwork/one/$ARCH/" \;
             cp "$dir"/*pushbot-bark-crypto*.apk "feedwork/one/$ARCH/" 2>/dev/null || true
-            ARCH="$ARCH" SIGN_KEY="$APKKEY" USIGN_KEY="$USIGN_KEY" USIGN_BIN="$USIGNBIN" \
+            ARCH="$ARCH" SIGN_KEY="$APK_KEY" USIGN_KEY="$USIGN_KEY" USIGN_BIN="$USIGNBIN" \
               tools/make-feed.sh "feedwork/one/$ARCH" feed "$HOSTAPK"
           done
           # 若没有任何 apk 架构（纯 ipk 构建），至少生成 ipk 段
