@@ -509,7 +509,13 @@ jobs:
             ARCH=${dir#artifacts/pkgs-APK-}
             mkdir -p "feedwork/one/$ARCH"
             find artifacts -name "*pushbot-bark-crypto*.ipk" -exec cp {} "feedwork/one/$ARCH/" \;
-            cp "$dir"/*pushbot-bark-crypto*.apk "feedwork/one/$ARCH/" 2>/dev/null || true
+            # feed 内 apk 必须存原始名 name-version.apk：apk 按该约定自行拼下载 URL（架构由目录区分），
+            # Release 资产才需要架构后缀防平铺撞名——此处剥掉后缀还原
+            for f in "$dir"/*pushbot-bark-crypto*.apk; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              cp "$f" "feedwork/one/$ARCH/${base%_${ARCH}.apk}.apk"
+            done
             ARCH="$ARCH" SIGN_KEY="$APK_KEY" USIGN_KEY="$USIGN_KEY" USIGN_BIN="$USIGNBIN" \
               tools/make-feed.sh "feedwork/one/$ARCH" feed "$HOSTAPK"
           done
