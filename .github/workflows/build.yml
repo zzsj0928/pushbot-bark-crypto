@@ -483,7 +483,9 @@ jobs:
           mv feed /tmp/newfeed
           if git ls-remote --exit-code origin feed >/dev/null 2>&1; then
             git fetch origin feed
-            git checkout -B feed origin/feed
+            # -f：丢弃 chmod 等 incidental 本地改动（模式位变更会让普通 checkout 中止），
+            # 未跟踪的生成产物与 /tmp 内容不受影响
+            git checkout -f -B feed origin/feed
           else
             git checkout --orphan feed
             git rm -rf --cached . >/dev/null 2>&1 || true
